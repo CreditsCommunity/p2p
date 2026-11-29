@@ -1,6 +1,7 @@
 #include "routing_table.h"
 
 #include <algorithm>
+#include <random>
 #include <thread>
 
 #include "network.h"
@@ -20,6 +21,8 @@ RoutingTable::RoutingTable(ba::io_context& io,
       k_buckets_(new KBucket[kBucketsNum]),
       pinger_(*this),
       explorer_(*this, Network::Instance().GetConfig().full_net_discovery) {
+  // Host::Run has just looked the boot nodes up
+  next_boot_recheck_ = std::chrono::steady_clock::now() + kBootRecheckInterval;
   socket_->Open();
 
   pinger_.Start(pinger_stopper_.get_future());
@@ -67,6 +70,37 @@ void RoutingTable::AddNodes(const std::vector<NodeEntrance>& nodes) {
   }
 }
 
+void RoutingTable::Reset(const std::vector<NodeEntrance>& nodes) {
+  std::vector<NodeEntrance> removed;
+  {
+    Guard g(k_bucket_mux_);
+    for (size_t i = 0; i < kBucketsNum; ++i) {
+      const auto& bucket_nodes = k_buckets_[i].GetNodes();
+      removed.insert(removed.end(), bucket_nodes.begin(), bucket_nodes.end());
+      k_buckets_[i].Clear();
+    }
+    total_nodes_ = 0;
+    // the lost peers stay: they are not in `nodes` and still to be pinged again
+    answering_since_.clear();
+  }
+  pinger_.Clear();
+  explorer_.Clear();
+
+  for (const auto& n : removed) {
+    NotifyHost(n, RoutingTableEventType::kNodeRemoved);
+  }
+
+  // the table is empty: a lookup of our own id from these nodes (AddNodes)
+  std::vector<NodeEntrance> unique;
+  for (const auto& n : nodes) {
+    if (n.id == host_data_.id) continue;
+    if (std::find_if(unique.begin(), unique.end(), [&n](const NodeEntrance& u) { return u.id == n.id; }) == unique.end()) {
+      unique.push_back(n);
+    }
+  }
+  AddNodes(unique);
+}
+
 bool RoutingTable::HasNode(const NodeId& id, NodeEntrance& result) {
   Guard g(k_bucket_mux_);
   return k_buckets_[KBucketIndex(id)].Get(id, result);
@@ -101,6 +135,79 @@ void RoutingTable::GetKnownNodes(std::vector<NodeEntrance>& result) {
   }
 }
 
+void RoutingTable::GetBucketNodes(std::vector<NodeEntrance>& result) {
+  result.clear();
+  Guard g(k_bucket_mux_);
+  for (size_t i = 0; i < kBucketsNum; ++i) {
+    const auto& nodes = k_buckets_[i].GetNodes();
+    result.insert(result.end(), nodes.begin(), nodes.end());
+  }
+}
+
+void RoutingTable::GetLostNodes(std::vector<NodeEntrance>& result) {
+  result.clear();
+  Guard g(lost_mux_);
+  lost_.Get(result);
+}
+
+void RoutingTable::PingLostAndBootNodes() {
+  using namespace std::chrono;
+  const auto now = steady_clock::now();
+
+  // the lost peers at their recorded endpoint, even when their id is in the k-buckets again: an entry
+  // leaves the list only once that endpoint answers and is back in the k-buckets (OnPacketReceived)
+  std::vector<NodeEntrance> targets;
+  {
+    Guard g(lost_mux_);
+    targets = lost_.Due(now);
+  }
+
+  if (now >= next_boot_recheck_) {
+    next_boot_recheck_ = now + kBootRecheckInterval;
+    auto& config = Network::Instance().GetConfig();
+    const auto boot_nodes = config.use_default_boot_nodes ? GetDefaultBootNodes() : config.custom_boot_nodes;
+    for (size_t i = 0; i < boot_nodes.size() && i < kMaxBootRecheck; ++i) {
+      const auto& n = boot_nodes[i];
+      if (n.id == host_data_.id) continue;
+      Guard g(k_bucket_mux_);
+      auto index = KBucketIndex(n.id);
+      if (index != kIvalidIndex && k_buckets_[index].Exists(n.id)) continue;
+      targets.push_back(n);
+    }
+  }
+
+  size_t sent = 0;
+  for (const auto& n : targets) {
+    if (n.id == host_data_.id) continue;
+    if (host_.IsEndpointBanned(n.address, n.udp_port)) continue;
+
+    PingDatagram ping(host_data_);
+    socket_->Send(ping.ToUdp(n));
+    ++sent;
+  }
+
+  if (sent) {
+    LOG(DEBUG) << "Rediscovery: pinged " << sent << " lost peer(s) or boot node(s) missing from the routing table";
+  }
+}
+
+void RoutingTable::OnEvicted(const NodeEntrance& node) {
+  auto it = answering_since_.find(node.id);
+  if (it == answering_since_.end()) return;  // never answered a ping of ours
+  const auto now = std::chrono::steady_clock::now();
+  const auto tenure = now - it->second;
+  answering_since_.erase(it);
+
+  bool kept = false;
+  {
+    Guard g(lost_mux_);
+    kept = lost_.Add(node, tenure, now);
+  }
+  LOG(INFO) << "Rediscovery: " << IdToBase58(node.id) << " stopped answering after "
+            << std::chrono::duration_cast<std::chrono::seconds>(tenure).count() << " s in the routing table"
+            << (kept ? ", it will be pinged again" : ", not kept (lost list full)");
+}
+
 std::vector<NodeEntrance> RoutingTable::GetBroadcastList(const NodeId& received_from) {
   std::vector<NodeEntrance> ret;
   int32_t index = KBucketIndex(received_from);
@@ -121,27 +228,16 @@ std::vector<NodeEntrance> RoutingTable::GetBroadcastList(const NodeId& received_
   return ret;
 }
 
-void RoutingTable::UpdateTcpPort(const NodeId& id, uint16_t port) {
-  auto index = KBucketIndex(id);
-  if (index == kIvalidIndex) return;
-
-  NodeEntrance contacts;
-
-  Guard g(k_bucket_mux_);
-  auto& bucket = k_buckets_[index];
-
-  if (bucket.Get(id, contacts) && port != contacts.tcp_port) {
-    contacts.tcp_port = port;
-    bucket.Update(contacts);
-  }
-}
-
 void RoutingTable::OnPacketReceived(const bi::udp::endpoint& from, const ByteVector& data) {
   if (host_.IsEndpointBanned(from.address(), from.port())) return;
 
   auto packet = KademliaDatagram::ReinterpretUdpPacket(from, data);
   if (!packet) return;
 
+  // As in the official code, a datagram whose id the k-buckets hold at another endpoint is dropped,
+  // a lost peer's answer too: an entry in the k-buckets is never displaced. Its lost entry stays and is
+  // pinged again; once the pinger evicts the holder (three unanswered pings, as any node that stops
+  // answering), the peer's next answer brings it back by the usual add.
   if (!CheckEndpoint(*packet)) {
     LOG(DEBUG) << "Endpoint check failed from " << from.address() << ", " << from.port();
     return;
@@ -149,15 +245,23 @@ void RoutingTable::OnPacketReceived(const bi::udp::endpoint& from, const ByteVec
 
   // a node's user data (version, capabilities) is refreshed only from the answer to a ping of
   // ours: an unsolicited datagram with a forged source address cannot change it
+  bool answered = false;
   bool refresh_user_data = false;
+  // the answer of a lost peer, from an endpoint recorded when it was lost, to the ping
+  // PingLostAndBootNodes sent there (LostPeers::Verified)
+  bool lost_answered = false;
 
   switch (packet->DatagramType()) {
     case PingDatagram::type :
       HandlePing(*packet);
       break;
-    case PingRespDatagram::type :
-      refresh_user_data = pinger_.CheckPingResponce(*packet) && packet->has_user_data;
+    case PingRespDatagram::type : {
+      answered = pinger_.CheckPingResponce(*packet);
+      refresh_user_data = answered && packet->has_user_data;
+      Guard g(lost_mux_);
+      lost_answered = lost_.Verified(packet->node_from, std::chrono::steady_clock::now(), kPingExpirationSeconds).has_value();
       break;
+    }
     case FindNodeDatagram::type :
       HandleFindNode(*packet);
       break;
@@ -168,7 +272,26 @@ void RoutingTable::OnPacketReceived(const bi::udp::endpoint& from, const ByteVec
       break;
   }
 
-  UpdateKBuckets(packet->node_from, refresh_user_data);
+  UpdateKBuckets(packet->node_from, answered, refresh_user_data);
+
+  // A lost entry leaves once its endpoint is in the k-buckets (not while its bucket is full) and has
+  // answered a ping of ours there: the retry ping (lost_answered), or the pinger's own (answered: the
+  // peer came back by a datagram of its own, then answered at that endpoint).
+  if ((lost_answered || answered) && HoldsEndpoint(packet->node_from)) {
+    std::optional<std::chrono::steady_clock::time_point> lost_at;
+    {
+      Guard g(lost_mux_);
+      lost_at = lost_.Remove(packet->node_from);
+    }
+    if (lost_at) {
+      OnLostPeerBack(packet->node_from, *lost_at);
+    }
+  }
+}
+
+bool RoutingTable::HoldsEndpoint(const NodeEntrance& node) {
+  NodeEntrance held;
+  return HasNode(node.id, held) && held.address == node.address && held.udp_port == node.udp_port;
 }
 
 bool RoutingTable::CheckEndpoint(const KademliaDatagram& d) {
@@ -197,29 +320,60 @@ void RoutingTable::HandleFindNode(const KademliaDatagram& d) {
   socket_->Send(answer.ToUdp(d.node_from));
 }
 
-void RoutingTable::UpdateKBuckets(const NodeEntrance& node, bool refresh_user_data) {
+void RoutingTable::UpdateKBuckets(const NodeEntrance& node, bool answered, bool refresh_user_data) {
   if (node.id == host_data_.id) return;
 
-  Guard g(k_bucket_mux_);
-  KBucket& bucket = k_buckets_[KBucketIndex(node.id)];
-  NodeEntrance existing;
-  if (bucket.Get(node.id, existing)) {
-    // The entry is refreshed only from its own endpoint (checked again under the lock: the entry
-    // may have changed since CheckEndpoint), and only its user data (version, capabilities):
-    // address and ports stay as recorded (the TCP port is UpdateTcpPort's).
-    if (refresh_user_data && existing.user_data != node.user_data &&
-        existing.address == node.address && existing.udp_port == node.udp_port) {
-      existing.user_data = node.user_data;
-      bucket.Update(existing);
+  {
+    Guard g(k_bucket_mux_);
+    KBucket& bucket = k_buckets_[KBucketIndex(node.id)];
+    NodeEntrance existing;
+    if (bucket.Get(node.id, existing)) {
+      const bool same_endpoint = existing.address == node.address && existing.udp_port == node.udp_port;
+      // The entry is refreshed only from its own endpoint (checked again under the lock: the entry
+      // may have changed since CheckEndpoint), and only its user data (version, capabilities):
+      // address and ports stay as recorded.
+      if (refresh_user_data && existing.user_data != node.user_data && same_endpoint) {
+        existing.user_data = node.user_data;
+        bucket.Update(existing);
+      }
+      if (answered && same_endpoint) {
+        answering_since_.emplace(node.id, std::chrono::steady_clock::now());
+      }
+      bucket.Promote(node.id);
+    } else if (bucket.Size() < k) {
+      bucket.AddNode(node);
+      ++total_nodes_;
+      if (answered) {
+        answering_since_.emplace(node.id, std::chrono::steady_clock::now());
+      }
+      NotifyHost(node, RoutingTableEventType::kNodeAdded);
+    } else {
+      pinger_.SendPing(bucket.LeastRecentlySeen(), bucket, std::make_shared<NodeEntrance>(node));
     }
-    bucket.Promote(node.id);
-  } else if (bucket.Size() < k) {
-    bucket.AddNode(node);
-    ++total_nodes_;
-    NotifyHost(node, RoutingTableEventType::kNodeAdded);
-  } else {
-    pinger_.SendPing(bucket.LeastRecentlySeen(), bucket, std::make_shared<NodeEntrance>(node));
   }
+}
+
+void RoutingTable::OnLostPeerBack(const NodeEntrance& node, std::chrono::steady_clock::time_point lost_at) {
+  const auto now = std::chrono::steady_clock::now();
+  LOG(INFO) << "Rediscovery: " << IdToBase58(node.id) << " answers again at its endpoint "
+            << std::chrono::duration_cast<std::chrono::seconds>(now - lost_at).count()
+            << " s after it stopped answering";
+  // A lookup of a random id through it, as the explorer makes every minute through the nearest
+  // nodes: every node the lookup reaches hears from us and adds us, and those that answer come back
+  // here. At most one every kRediscoveryLookupInterval, however many lost peers come back at once.
+  auto last = last_rediscovery_lookup_.load();
+  if (now - last >= kRediscoveryLookupInterval && last_rediscovery_lookup_.compare_exchange_strong(last, now)) {
+    explorer_.Find(RandomId(), {node});
+  }
+}
+
+NodeId RoutingTable::RandomId() {
+  thread_local std::mt19937 gen(std::random_device{}());
+  std::uniform_int_distribution<uint32_t> dist;
+  NodeId id;
+  uint32_t* ptr = id.GetPtr();
+  std::generate(ptr, ptr + id.size() / sizeof(uint32_t), [&]() -> uint32_t { return dist(gen); });
+  return id;
 }
 
 std::vector<NodeEntrance> RoutingTable::NearestNodes(const NodeId& target) {
@@ -255,11 +409,16 @@ std::vector<NodeEntrance> RoutingTable::NearestNodes(const NodeId& target) {
 }
 
 void RoutingTable::OnNodeFound(const NodeEntrance& node) {
-  if (node.id == host_data_.id) return;
+  if (node.id == host_data_.id) {
+    NotifyHost(node, RoutingTableEventType::kOwnEndpointFound);
+    return;
+  }
   NotifyHost(node, RoutingTableEventType::kNodeFound);
 }
 
 void RoutingTable::OnNodeNotFound(const NodeId& id) {
+  // a lookup of this node's own id (Host's check of its address) that no peer answered
+  if (id == host_data_.id) return;
   NodeEntrance node;
   node.id = id;
   NotifyHost(node, RoutingTableEventType::kNodeNotFound);

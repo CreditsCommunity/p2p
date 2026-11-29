@@ -16,17 +16,18 @@ organisation.
 
 ## Branches: read this first
 
-- **`master`** (the default branch) has the tree of `community/p9`, the branch the node uses, plus
-  AGENTS.md, CLAUDE.md and the CI. Its history also contains the earlier upstream commits of
-  `master` (`08a835d`..`fde465a`: the `net::Manager` interface and install approach, a cmake fix,
-  a host data race fix identical to `8fb3c51`, already in `community/p9`, and a pinger duplicate
-  fix), merged in November 2026 without their changes: that
-  interface still exposes the fragment API `community/p9` removed, and the node does not use it.
-  Their code is in the history if one of them is ever wanted (the pinger fix `fde465a` has not
-  been evaluated for the node).
-- The node's submodule is pinned to commit `09252ec` of `community/p9` (check with
-  `git ls-tree HEAD p2p` in the node). Do not move or rewrite `community/p9`. New work is based on
-  `master`; the node then bumps its gitlink in a PR of its own.
+- **`master`** (the default branch) is the trunk the node uses: the node's submodule `p2p/` is
+  pinned to a commit of `master` (check with `git ls-tree HEAD p2p` in the node). New work is based
+  on `master`; the node then bumps its gitlink in a PR of its own.
+- **`community/p9`** is the earlier trunk. Until November 2026 the node was pinned to it and the
+  fixes up to p2p#6 (`c8474a6`) went there; in November 2026 it was merged into `master`, whose code
+  is now the same. It is kept for history: do not move, rewrite or base new work on it.
+- The history of `master` also contains the earlier upstream commits (`08a835d`..`fde465a`: the
+  `net::Manager` interface and install approach, a cmake fix, a host data race fix identical to
+  `8fb3c51`, already in `community/p9`, and a pinger duplicate fix), merged in November 2026
+  without their changes: that interface still exposes the fragment API `community/p9` removed, and
+  the node does not use it. Their code is in the history if one of them is ever wanted (the pinger
+  fix `fde465a` has not been evaluated for the node).
 - `creditscom` holds the original author's later line (`8fb3c51` + a pinger fix + leveldb removed).
 - A change here reaches mainnet only through a node release. The wire format (datagrams, packet
   headers, message framing) is shared with every node on the network, including the official node
@@ -90,7 +91,7 @@ run: changes are validated through a node PR that bumps the submodule.
 ## Pitfalls
 
 - Code here handles data from untrusted peers: bound every size read from the network before
-  allocating or copying (see the 256 MiB packet header cap on `community/p9`).
+  allocating or copying (see the 256 MiB packet header cap in `src/connection.cc`).
 - The host runs a Boost.Asio `io_context` on its own thread and the net explorer runs discovery on
   another: shared state needs its lock (several fixes on both branches were data races).
 - Network-facing changes go to the node's private test network before mainnet.
